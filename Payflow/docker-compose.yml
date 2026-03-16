@@ -1,0 +1,139 @@
+version: "3.9"
+
+networks:
+  payflow-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  mongo-data:
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: payflow-postgres
+    environment:
+      POSTGRES_DB: payflow
+      POSTGRES_USER: payflow
+      POSTGRES_PASSWORD: payflow_secret
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - payflow-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payflow -d payflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mongodb:
+    image: mongo:6
+    container_name: payflow-mongo
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: payflow
+      MONGO_INITDB_ROOT_PASSWORD: payflow_secret
+      MONGO_INITDB_DATABASE: payflow_audit
+    volumes:
+      - mongo-data:/data/db
+    networks:
+      - payflow-net
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: payflow-redis
+    networks:
+      - payflow-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: payflow-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - payflow-net
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | timeout 2 nc localhost 2181 | grep -q imok || cub zk-ready localhost:2181 10"]
+      interval: 10s
+      timeout: 15s
+      retries: 10
+      start_period: 20s
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: payflow-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+    networks:
+      - payflow-net
+    healthcheck:
+      test: ["CMD", "bash", "-c", "cub kafka-ready -b localhost:9092 1 10"]
+      interval: 15s
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: payflow-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      POSTGRES_URL: jdbc:postgresql://postgres:5432/payflow
+      POSTGRES_USER: payflow
+      POSTGRES_PASSWORD: payflow_secret
+      MONGO_URI: mongodb://payflow:payflow_secret@mongodb:27017/payflow_audit?authSource=admin
+      REDIS_HOST: redis
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      JWT_SECRET: payflow-super-secret-key-change-in-production-min-256-bits
+      JWT_EXPIRY_MS: 86400000
+    ports:
+      - "8080:8080"
+    networks:
+      - payflow-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: payflow-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:80"
+    networks:
+      - payflow-net
